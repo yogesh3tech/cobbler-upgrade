@@ -54,7 +54,65 @@ wc -l /tmp/bond-block.txt
 
 
 ###
+es. Put the 49 lines in their own snippet file, and add just one line to rhel103.ks. That's how your template already handles everything else ($SNIPPET('partition_select_plan'), $SNIPPET('publickey_root') and so on). The logic is the same, it just lives in a separate file.
 
-sed -i '/^# Network information/r /tmp/bond-block.txt' rhel103.ks
+What you get:
 
-grep -n -E '^# Network information|^network|^#if \$bond_count|^reboot' rhel103.ks
+rhel103.ks stays short and readable.
+Any future RHEL 10.x template can reuse the same snippet with one line.
+9.x is unaffected, because only templates that call the new snippet use it.
+Steps
+
+1. If you already inserted the block into rhel103.ks, undo that first:
+
+bash
+cd /var/lib/cobbler/templates
+cp -p rhel103.ks.bak3 rhel103.ks
+
+2. Find the snippets directory (normally /var/lib/cobbler/snippets):
+
+bash
+grep autoinstall_snippets_dir /etc/cobbler/settings.yaml
+ls /var/lib/cobbler/snippets/ | head
+
+3. Create the snippet from the block. If /tmp/bond-block.txt already exists with 49 lines, copy it. If not, create it first with the cat > /tmp/bond-block.txt <<'EOF' ... EOF command from my last message.
+
+bash
+ls /var/lib/cobbler/snippets/rhel10_bond_network 2>/dev/null && echo "NAME TAKEN - stop"
+install -m 0644 /tmp/bond-block.txt /var/lib/cobbler/snippets/rhel10_bond_network
+restorecon -v /var/lib/cobbler/snippets/rhel10_bond_network
+wc -l /var/lib/cobbler/snippets/rhel10_bond_network        # expect 49
+
+The first line just confirms the name isn't already in use.
+
+4. Add the one line to rhel103.ks, under # Network information:
+
+bash
+cd /var/lib/cobbler/templates
+cp -p rhel103.ks rhel103.ks.bak4
+sed -i "/^# Network information/a \$SNIPPET('rhel10_bond_network')" rhel103.ks
+grep -n -A2 '^# Network information' rhel103.ks
+
+✅ Expected:
+
+NN:# Network information
+NN:$SNIPPET('rhel10_bond_network')
+NN:##$SNIPPET('network_config')
+
+Template section after the change:
+
+# Network information
+$SNIPPET('rhel10_bond_network')
+##$SNIPPET('network_config')
+# Reboot after installation
+reboot
+Verifying
+
+The template now shows only the snippet line, so check the rendered output once the test host exists:
+
+bash
+cobbler system get-autoinstall --name=<test-host> | grep -E '^network|ifcfg'
+
+✅ Expected: one network --device=bond0 ... --bondslaves=... --bondopts=mode=active-backup,... line, and nothing mentioning ifcfg.
+
+Keep the snippet file with your Cobbler config, in your backups or a Git repo. A Cobbler RPM update won't overwrite it, since it isn't one of the bundled snippets, but it's now part of your 10.x build.
