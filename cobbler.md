@@ -375,3 +375,45 @@ systemctl restart cobblerd && cobbler sync
 - **Adding more 10.3 hosts:** repeat **Steps 5–7** with each host's values.
 - **RHEL 10.x point releases** (10.4 and later) use the same `rhel10` signature. Import each one as its own distro, e.g. `--name=rhel-server-10.4`.
  
+
+
+
+
+Quick verification of the import:
+
+bash
+cobbler distro report --name=rhel-server-10.3-x86_64 | grep -Ei 'breed|os version|kernel|initrd'
+cobbler profile report --name=rhel-server-10.3-x86_64 | grep -Ei 'distribution|autoinstall'
+ls -l /var/www/cobbler/images/rhel-server-10.3-x86_64/
+findmnt /media/rhel103 || echo "unmounted OK"
+
+✅ Expected:
+
+The distro shows os version: rhel10 and breed: redhat, with its kernel and initrd under distro_mirror/rhel-server-10.3-x86_64/images/pxeboot/.
+The profile's autoinstall is rhel103.ks.
+images/rhel-server-10.3-x86_64/ contains vmlinuz and initrd.img.
+
+The last line confirms the ISO is unmounted. If it's still mounted, run umount /media/rhel103.
+
+Early template check (no host needed yet). This renders the profile alone, so you should get the DHCP fallback line. It proves the template and your new rhel10_bond_network snippet load without errors:
+
+bash
+cobbler profile get-autoinstall --name=rhel-server-10.3-x86_64 > /root/ks-profile-10.3.cfg
+grep -nE '^network|^url|^rootpw|ifcfg|[Ee]rror|Traceback' /root/ks-profile-10.3.cfg
+
+✅ Expected:
+
+url --url=http://.../rhel-server-10.3-x86_64
+rootpw --iscrypted $6$...
+network --bootproto=dhcp
+no ifcfg, Error or Traceback lines
+Next: Step 5, add the test host
+
+Use your script with a config file that lists only the test host:
+
+bash
+python3 createsystems.py <test-config-file> --profile=rhel-server-10.3-x86_64 \
+  --slave1=<nic1-name> --slave2=<nic2-name>
+cobbler system get-autoinstall --name=<test-host> | grep -E '^network|ifcfg'
+
+Paste the output of the profile check and the system network line here, with any password hashes redacted, and I'll confirm everything before you cobbler sync and PXE-boot the host.
