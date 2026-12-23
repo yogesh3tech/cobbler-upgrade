@@ -53,7 +53,7 @@ wc -l /tmp/bond-block.txt
 
 
 
-
+###
 
 sed -i '/^# Network information/r /tmp/bond-block.txt' rhel103.ks
 
