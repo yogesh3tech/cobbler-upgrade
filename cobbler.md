@@ -1,8 +1,8 @@
 SIG=$(awk -F'"' '/^signature_path/ {print $2}' /etc/cobbler/settings.yaml); echo "SIG=$SIG"; ls -l "$SIG"
 
 
-Step 2, revised: build and test without installing
-bash
+##########
+Step 2 
 cd /var/lib/cobbler
 cp -p "$SIG" "$SIG.bak"
 jq '.breeds.redhat.rhel10 = (.breeds.redhat.rhel9
@@ -22,7 +22,7 @@ for f in files:
     print(f"{b:50} rhel9={bool(r9.match(b))}  rhel10={bool(r10.match(b))}")
 EOF
 
-
+##########
 
 
 
