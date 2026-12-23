@@ -1,3 +1,8 @@
+SIG=$(awk -F'"' '/^signature_path/ {print $2}' /etc/cobbler/settings.yaml); echo "SIG=$SIG"; ls -l "$SIG"
+
+
+
+
 1. Back up and take a baseline
 
 systemctl stop cobblerd
