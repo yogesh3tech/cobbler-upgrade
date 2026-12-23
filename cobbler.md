@@ -29,121 +29,230 @@ EOF
 ##########
 
 
+Step 0: Prerequisites
+Copy the full RHEL 10.3 DVD ISO to the Cobbler server, for example /root/rhel-10.3-x86_64-dvd.iso. The boot ISO won't work.
+Have one test host ready, with iDRAC console access.
+bash
+rpm -q jq || dnf -y install jq
+sha256sum /root/rhel-10.3-x86_64-dvd.iso     # compare with the checksum on the Red Hat download page
 
-1. Back up and take a baseline
+✅ Check: the checksum matches.
 
+Step 1: Backup and baseline (read-only)
+bash
+cobbler profile list
+cobbler distro list
 systemctl stop cobblerd
-tar czf /root/cobbler-backup-$(date +%F).tgz /etc/cobbler /var/lib/cobbler /var/lib/tftpboot
+tar czf /root/cobbler-backup-$(date +%F).tgz /etc/cobbler /var/lib/cobbler /var/lib/tftpboot /var/www/cobbler/images
 systemctl start cobblerd
-P94=<your-9.4-profile-name>
-cobbler profile get-autoinstall --name=$P94 > /root/ks-9.4-before.cfg
-df -h /var/www/cobbler          # the 10.3 DVD import needs ~12 GB free
+for p in $(cobbler profile list); do cobbler profile get-autoinstall --name=$p > /root/ks-before-$p.cfg; done
+ls -lh /root/cobbler-backup-*.tgz /root/ks-before-*.cfg
+du -sh /var/www/cobbler/distro_mirror/*
+df -h /var/www/cobbler/distro_mirror
 
+✅ Check: the backup tarball exists, there's one ks-before-*.cfg per profile, and free space is at least the ISO size plus 10%.
 
-2. Add the rhel10 signature (rhel9 stays untouched)
+Step 2: Add the rhel10 signature
 
-Your 3.3.4 file may differ slightly from the 3.3.10 one I tested against, so look at the rhel9 regex first:
+2a. Set the path and check for an old backup (read-only):
 
-grep signature_path /etc/cobbler/settings.yaml     # normally /var/lib/cobbler/distro_signatures.json
-dnf -y install jq
+bash
+SIG=$(awk -F'"' '/^signature_path/ {print $2}' /etc/cobbler/settings.yaml); echo "SIG=$SIG"; ls -l "$SIG"
+ls -l /var/lib/cobbler/*.bak 2>/dev/null
+
+✅ Check: it prints SIG=/var/lib/cobbler/distro_signatures.json and lists that file. If a distro_signatures.json.bak already exists, use a dated name such as $SIG.bak-$(date +%F) everywhere below.
+
+2b. Build and test (live files unchanged):
+
+bash
 cd /var/lib/cobbler
-jq -r .breeds.redhat.rhel9.version_file distro_signatures.json   # expect "...)*9[\\.-]+..."
-
-
-Patch a copy, check it, and only then swap it in:
-
-cp -p distro_signatures.json distro_signatures.json.bak
+cp -p "$SIG" "$SIG.bak"
 jq '.breeds.redhat.rhel10 = (.breeds.redhat.rhel9
-     | .version_file |= sub("\\)\\*9\\["; ")*10["))' distro_signatures.json.bak > /tmp/sig.new \
- && jq -e '.breeds.redhat.rhel10.version_file != .breeds.redhat.rhel9.version_file' /tmp/sig.new \
- && install -m 0644 /tmp/sig.new distro_signatures.json && restorecon -v distro_signatures.json
-systemctl restart cobblerd && cobbler signature reload
+     | .version_file |= sub("\\)(?<s>\\*?)9"; ")\(.s)10"))' "$SIG.bak" > /tmp/sig.new
+jq -r '.breeds.redhat.rhel9.version_file, .breeds.redhat.rhel10.version_file' /tmp/sig.new
+
+python3 - "$SIG.bak" /tmp/sig.new <<'EOF'
+import json, re, glob, os, sys
+old = json.load(open(sys.argv[1]))['breeds']['redhat']
+new = json.load(open(sys.argv[2]))['breeds']['redhat']
+print("rhel9 entry unchanged:", old['rhel9'] == new['rhel9'])
+r9, r10 = re.compile(new['rhel9']['version_file']), re.compile(new['rhel10']['version_file'])
+files = glob.glob('/var/www/cobbler/distro_mirror/*/BaseOS/Packages/redhat-release-*.rpm')
+files.append('redhat-release-10.3-0.9.el10_3.x86_64.rpm')   # sample 10.3 name
+for f in files:
+    b = os.path.basename(f)
+    print(f"{b:50} rhel9={bool(r9.match(b))}  rhel10={bool(r10.match(b))}")
+EOF
+
+✅ Check: you see rhel9 entry unchanged: True, the 9.4 and 9.6 rows show rhel9=True rhel10=False, and the 10.3 row shows rhel9=False rhel10=True. If any row differs, stop and send me the output.
+
+2c. Install (this is the first live change):
+
+bash
+install -m 0644 /tmp/sig.new "$SIG" && restorecon -v "$SIG"
+systemctl restart cobblerd && sleep 5 && cobbler signature reload
 cobbler signature report --name=redhat | grep -E 'rhel9|rhel10'
+cobbler distro list
 
+✅ Check: the signature report shows both rhel9 and rhel10, and both 9.x distros are still listed.
 
-The middle check prints true. Its job is to stop a rhel10 entry with the same regex as rhel9 from going in, because that entry would also match 9.x ISOs. If it prints false, nothing is replaced. In that case send me the rhel9 regex and I'll adjust the command.
+Step 3: Create the RHEL 10.3 template (new file only)
 
+This is the same content as the rhel10-minimal-bond.ks I sent you earlier, which validated as RHEL10. The 'EOF' quoting keeps the $ variables literal for Cobbler to fill in.
 
-3. Install the new template
+bash
+cat > /var/lib/cobbler/templates/rhel10-minimal-bond.ks <<'EOF'
+## Cobbler template: RHEL 10.x minimal install, bond0 in active-backup (mode 1)
+## Per-system autoinstall_meta: os_disk, bond_slaves, and either bond_ip/bond_netmask/bond_gw/bond_dns
+## for static addressing or no bond_ip for DHCP on the bond.
+text
+url --url=$tree
+lang en_US.UTF-8
+keyboard us
+timezone America/New_York --utc
+rootpw --iscrypted $default_password_crypted
+selinux --enforcing
+firewall --enabled --ssh
 
-Copy rhel10-minimal-bond.ks to the server, then:
+# --- Disk: touch ONLY the OS disk (data disks are ignored) ---
+ignoredisk --only-use=$os_disk
+zerombr
+clearpart --all --initlabel --drives=$os_disk
+autopart --type=lvm
 
-install -m 0644 rhel10-minimal-bond.ks /var/lib/cobbler/templates/
+# --- Network: bond0, mode 1 (active-backup) ---
+#if $getVar('bond_ip','') != ''
+network --device=bond0 --bootproto=static --ip=$bond_ip --netmask=$bond_netmask --gateway=$bond_gw --nameserver=$bond_dns --bondslaves=$bond_slaves --bondopts=mode=active-backup,miimon=100 --onboot=yes --hostname=$hostname
+#else
+network --device=bond0 --bootproto=dhcp --bondslaves=$bond_slaves --bondopts=mode=active-backup,miimon=100 --onboot=yes --hostname=$hostname
+#end if
+
+reboot
+
+%packages
+@^minimal-environment
+%end
+
+%post --log=/root/ks-post.log
+#if $getVar('system_name','') != ''
+## Tell Cobbler the install finished (turns off netboot when pxe_just_once is enabled)
+curl -s -o /dev/null "http://$http_server/cblr/svc/op/nopxe/system/$system_name" || true
+#end if
+%end
+EOF
+chmod 0644 /var/lib/cobbler/templates/rhel10-minimal-bond.ks
 restorecon -v /var/lib/cobbler/templates/rhel10-minimal-bond.ks
+grep -c . /var/lib/cobbler/templates/rhel10-minimal-bond.ks
 
-The template is self-contained and uses no shared snippets, so your 9.4 snippets can't break it, and it can't break them.
+✅ Check: the file exists, and grep -c shows about 37 non-empty lines.
 
-Install: @^minimal-environment, LVM autopart, SELinux enforcing, firewall with SSH, root password from your Cobbler default_password_crypted.
-Disks: it uses only the OS disk (ignoredisk --only-use), so data disks are never wiped.
-Network: bond0 in mode=active-backup,miimon=100 (mode 1), static IP or DHCP.
-Finish: at the end it tells Cobbler the install is done, so pxe_just_once still works.
-Timezone: set to America/New_York. Edit it if that's wrong for you.
+Optional edits:
 
-
-4. Import the RHEL 10.3 DVD
-
-Use the full DVD ISO, not the boot ISO:
-
-mkdir -p /mnt/rhel103 && mount -o loop,ro rhel-10.3-x86_64-dvd.iso /mnt/rhel103
-cobbler import --name=rhel-10.3 --arch=x86_64 --path=/mnt/rhel103 \
+Change timezone if America/New_York is wrong for you.
+If you need root SSH logins with a password, change the rootpw line to rootpw --iscrypted --allow-ssh $default_password_crypted. RHEL 10 blocks them by default.
+Step 4: Import the 10.3 DVD (new distro and profile only)
+bash
+mkdir -p /mnt/rhel103
+mount -o loop,ro /root/rhel-10.3-x86_64-dvd.iso /mnt/rhel103
+ls /mnt/rhel103/BaseOS/Packages/redhat-release-*        # expect a redhat-release-10.3 RPM
+cobbler import --name=rhel-server-10.3 --arch=x86_64 --path=/mnt/rhel103 \
   --breed=redhat --os-version=rhel10 --autoinstall=rhel10-minimal-bond.ks
 umount /mnt/rhel103
-cobbler distro report --name=rhel-10.3-x86_64 | grep -Ei 'os version|kernel|initrd'
-cobbler profile report --name=rhel-10.3-x86_64 | grep -i autoinstall
 
+cobbler distro list
+cobbler distro report --name=rhel-server-10.3-x86_64 | grep -Ei 'breed|os version|kernel|initrd|autoinstall meta'
+cobbler profile report --name=rhel-server-10.3-x86_64 | grep -Ei 'distribution|autoinstall'
+ls /var/www/cobbler/distro_mirror/
 
-The import creates distro and profile rhel-10.3-x86_64 and copies the tree to /var/www/cobbler/distro_mirror/. --autoinstall keeps the new profile off the stock sample.ks, which still has the removed auth command.
+✅ Check:
 
-5. Add a test host
+The import ends with *** TASK COMPLETE ***.
+The distro shows os_version: rhel10, and its kernel and initrd paths point into distro_mirror/rhel-server-10.3-x86_64/images/pxeboot/.
+The profile's autoinstall is rhel10-minimal-bond.ks.
+Both 9.x distros are still listed.
+Step 5: Collect the test host's details
 
-Add it the same way you add 9.4 hosts. The only differences are --profile and --autoinstall-meta:
+Take these from a 9.x host on the same hardware, or from the target host:
 
-cobbler system add --name=ahab-901 --profile=rhel-10.3-x86_64 \
+bash
+ip -br link                                  # NIC names for the two bond slaves, e.g. ens1f0 ens1f1
+ip link show ens1f0 | grep ether             # MAC of the NIC the server PXE-boots from
+ls -l /dev/disk/by-path/ | grep -v part      # stable path of the OS disk (not a data disk)
+
+You need:
+
+Hostname (FQDN)
+PXE NIC name and MAC. This NIC must be one of the two bond slaves.
+The two slave NIC names
+OS disk by-path
+Static IP, netmask, gateway and DNS, or nothing if you want DHCP on the bond
+Step 6: Add the test system (new record only)
+
+Follow the same pattern you use for 9.4 hosts. Only --profile and --autoinstall-meta are new:
+
+bash
+cobbler system add --name=ahab-901 --profile=rhel-server-10.3-x86_64 \
   --hostname=ahab-901.example.com \
   --interface=ens1f0 --mac=AA:BB:CC:DD:EE:01 \
   --netboot-enabled=true \
   --autoinstall-meta="os_disk=/dev/disk/by-path/pci-0000:3b:00.0-scsi-0:2:0:0 bond_slaves=ens1f0,ens1f1 bond_ip=10.1.2.31 bond_netmask=255.255.255.0 bond_gw=10.1.2.1 bond_dns=10.1.0.53,10.1.0.54"
+cobbler system report --name=ahab-901 | grep -Ei 'profile|hostname|mac|netboot|autoinstall meta'
 
+For DHCP on the bond, leave out bond_ip, bond_netmask, bond_gw and bond_dns.
 
-Fill these in per host:
+✅ Check: the report shows the right profile, MAC and meta values.
 
---mac: the NIC the server PXE-boots from. It must be one of the two bond slaves.
-os_disk: I'd use a /dev/disk/by-path or by-id name rather than sda. On boxes with many drives, sda can land on a data disk. A 9.4 host on the same hardware will show the right path (ls -l /dev/disk/by-path).
-bond_slaves: the interface names. Take them from a 9.4 host on the same hardware. Predictable naming should give RHEL 10 the same names, but check this on the first host.
-DHCP on the bond: leave out bond_ip, bond_netmask, bond_gw and bond_dns. The bond takes the first slave's MAC.
+Step 7: Render, sync and confirm 9.x is unchanged
+bash
+cobbler system get-autoinstall --name=ahab-901 > /root/ks-ahab-901.cfg
+grep -E '^(url|ignoredisk|clearpart|network|rootpw)' /root/ks-ahab-901.cfg
+ksvalidator -l | grep -q RHEL10 && ksvalidator -v RHEL10 /root/ks-ahab-901.cfg || echo "local pykickstart has no RHEL10 profile, skip"
 
-6. Render, sync and confirm 9.4 is unchanged
-
-cobbler system get-autoinstall --name=ahab-901 | grep -E '^(url|network|ignoredisk|clearpart)'
 cobbler sync
-cobbler profile get-autoinstall --name=$P94 | diff /root/ks-9.4-before.cfg - && echo "9.4 unchanged"
 
-cobbler sync regenerates PXE and DHCP files for every system. That's routine and uses the same data, so your 9.4 hosts get identical boot entries.
+for f in /root/ks-before-*.cfg; do p=${f#/root/ks-before-}; p=${p%.cfg}
+  cobbler profile get-autoinstall --name=$p | diff -q "$f" - >/dev/null && echo "UNCHANGED  $p" || echo "CHANGED    $p"
+done
 
-7. Install and verify
+✅ Check:
 
-PXE-boot the host and watch the iDRAC console. On the Cobbler server, run tail -f /var/log/httpd/access_log | grep rhel-10.3 to see the kickstart and packages being fetched.
+url points to .../rhel-server-10.3-x86_64.
+ignoredisk and clearpart show only the OS disk.
+network shows bond0 with mode=active-backup.
+rootpw holds a crypted hash and isn't empty.
+Every existing 9.4 and 9.6 profile prints UNCHANGED.
 
-After the install, check the bond, then test failover by downing the active slave and confirming the ping keeps going:
+cobbler sync rebuilds the PXE and DHCP files for all systems, which is normal and uses the same data, so your 9.x hosts get identical boot entries.
 
-cat /proc/net/bonding/bond0        # Mode: fault-tolerance (active-backup), both slaves up
+Step 8: Install the test host
+Open the iDRAC console and set a one-time PXE boot from the PXE NIC.
+On the Cobbler server, watch the kickstart and packages being fetched:
+bash
+tail -f /var/log/httpd/access_log | grep -E 'rhel-server-10.3|ahab-901'
+On the console, select the rhel-server-10.3 entry if your menu doesn't pick it automatically.
+
+✅ Check: the install completes and the host reboots into RHEL 10.3.
+
+If it fails, press Ctrl+Alt+F2 on the console for a shell and look at /tmp/anaconda.log and /tmp/storage.log. If it's UEFI with Secure Boot and the kernel is rejected, that's the Secure Boot chain rather than the kickstart; send me the error.
+
+Step 9: Verify on the new host
+bash
+cat /etc/redhat-release                          # Red Hat Enterprise Linux release 10.3
+cat /proc/net/bonding/bond0                       # Mode: fault-tolerance (active-backup), both slaves up
 nmcli -f NAME,TYPE,DEVICE con show
-ip link set ens1f0 down; ping -c3 10.1.2.1; ip link set ens1f0 up
+lsblk                                             # OS on the chosen disk, data disks untouched
+ip link set ens1f0 down; ping -c3 10.1.2.1; ip link set ens1f0 up      # failover test
+cat /proc/net/bonding/bond0 | grep -i 'active slave'
 
+✅ Check: the ping keeps working with one slave down, and the active slave switches over.
 
-Things to watch
-Root SSH: RHEL 10 blocks root SSH logins with a password by default. If you need them, change the template line to rootpw --iscrypted --allow-ssh $default_password_crypted, or log in on the console or with a key.
-UEFI Secure Boot: Cobbler boots the RHEL 10.3 kernel through the RHEL 9 grub on your Cobbler host. If the kernel is rejected on the first host, the Secure Boot chain is the cause. The kickstart isn't.
-Signature resets: a future Cobbler RPM update can replace distro_signatures.json. If 10.x imports start failing after an update, re-run step 2.
-Rollback
-
-This removes only what was added:
-
+Rollback (removes only what was added)
+bash
 cobbler system remove --name=ahab-901
-cobbler profile remove --name=rhel-10.3-x86_64
-cobbler distro remove --name=rhel-10.3-x86_64
+cobbler profile remove --name=rhel-server-10.3-x86_64
+cobbler distro remove --name=rhel-server-10.3-x86_64
+rm -rf /var/www/cobbler/distro_mirror/rhel-server-10.3-x86_64
+rm -f /var/lib/cobbler/templates/rhel10-minimal-bond.ks
 cp -p /var/lib/cobbler/distro_signatures.json.bak /var/lib/cobbler/distro_signatures.json
 systemctl restart cobblerd && cobbler sync
-
-
 
