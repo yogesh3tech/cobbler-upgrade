@@ -3,11 +3,15 @@ SIG=$(awk -F'"' '/^signature_path/ {print $2}' /etc/cobbler/settings.yaml); echo
 
 ##########
 Step 2 
+
 cd /var/lib/cobbler
+
 cp -p "$SIG" "$SIG.bak"
-jq '.breeds.redhat.rhel10 = (.breeds.redhat.rhel9
-     | .version_file |= sub("\\)(?<s>\\*?)9"; ")\(.s)10"))' "$SIG.bak" > /tmp/sig.new
+
+`jq '.breeds.redhat.rhel10 = (.breeds.redhat.rhel9 | .version_file |= sub("\\)(?<s>\\*?)9"; ")\(.s)10"))' "$SIG.bak" > /tmp/sig.new`
+
 jq -r '.breeds.redhat.rhel9.version_file, .breeds.redhat.rhel10.version_file' /tmp/sig.new
+
 
 python3 - "$SIG.bak" /tmp/sig.new <<'EOF'
 import json, re, glob, os, sys
