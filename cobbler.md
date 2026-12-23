@@ -1,6 +1,29 @@
 SIG=$(awk -F'"' '/^signature_path/ {print $2}' /etc/cobbler/settings.yaml); echo "SIG=$SIG"; ls -l "$SIG"
 
 
+Step 2, revised: build and test without installing
+bash
+cd /var/lib/cobbler
+cp -p "$SIG" "$SIG.bak"
+jq '.breeds.redhat.rhel10 = (.breeds.redhat.rhel9
+     | .version_file |= sub("\\)(?<s>\\*?)9"; ")\(.s)10"))' "$SIG.bak" > /tmp/sig.new
+jq -r '.breeds.redhat.rhel9.version_file, .breeds.redhat.rhel10.version_file' /tmp/sig.new
+
+python3 - "$SIG.bak" /tmp/sig.new <<'EOF'
+import json, re, glob, os, sys
+old = json.load(open(sys.argv[1]))['breeds']['redhat']
+new = json.load(open(sys.argv[2]))['breeds']['redhat']
+print("rhel9 entry unchanged:", old['rhel9'] == new['rhel9'])
+r9, r10 = re.compile(new['rhel9']['version_file']), re.compile(new['rhel10']['version_file'])
+files = glob.glob('/var/www/cobbler/distro_mirror/*/BaseOS/Packages/redhat-release-*.rpm')
+files.append('redhat-release-10.3-0.9.el10_3.x86_64.rpm')   # sample 10.3 name
+for f in files:
+    b = os.path.basename(f)
+    print(f"{b:50} rhel9={bool(r9.match(b))}  rhel10={bool(r10.match(b))}")
+EOF
+
+
+
 
 
 1. Back up and take a baseline
