@@ -417,3 +417,16 @@ python3 createsystems.py <test-config-file> --profile=rhel-server-10.3-x86_64 \
 cobbler system get-autoinstall --name=<test-host> | grep -E '^network|ifcfg'
 
 Paste the output of the profile check and the system network line here, with any password hashes redacted, and I'll confirm everything before you cobbler sync and PXE-boot the host.
+
+
+
+
+
+
+python3 createsystems.py --profile=rhel-server-10.3-x86_64 \
+  --netmask=255.255.255.224 \
+  --slave1=eno12399np0 --slave2=eno12409np1 \
+  <config-file>
+
+
+      
